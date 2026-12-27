@@ -15,6 +15,10 @@ Open `report.html` in the backup folder. Details are in `log`.
 | The source has restarted its binary logs | Take a new backup now. Older ones can be restored only up to the restart |
 | Views ... cannot be restored and were left out | They use tables or columns that no longer exist. Fix or drop them on the source. Their text is in `broken-views.sql` in the backup folder |
 | ... has FLOAT values and no primary key | Add a primary key. Until then, recovery stops at the first later change to an existing row of that table |
+| The second copy ... cannot be reached | Connect the disk or share. The next job catches up by itself |
+| Backup ... is not in the second copy | Run `Invoke-BackupJob.ps1` and read the error. Usually the second disk is full |
+| ... holds other binary logs | `SecondCopy` was used by another backup folder. Give each its own |
+| The alert could not be sent | Check `AlertWebhook` and the network. It is sent again with the next job |
 | Another backup job is already running | Wait. If nothing is running, no action is needed: the lock ends with its process |
 
 ## Someone dropped a table or deleted rows
@@ -46,7 +50,7 @@ If every backup has failed verification, the restore stops and says so. Read the
 
 ## The database server is lost
 
-1. Install the same MySQL version on a new machine and copy the backup folder there. Copy `config.example.psd1` to `config.psd1` and set the paths for that machine.
+1. Install the same MySQL version on a new machine and copy the backup folder there. If it was lost too, copy the second copy: it has the same layout. Copy `config.example.psd1` to `config.psd1` and set the paths for that machine.
 2. Run `Restore-MySql.ps1 -Directory ... -Latest`. It ends at the last copied binary log, so up to one copy interval of work is lost.
 3. The restored server is for getting data out: binary logging and events are off, and it listens on that computer only. Dump it, load it into the permanent server, and turn events on there.
 

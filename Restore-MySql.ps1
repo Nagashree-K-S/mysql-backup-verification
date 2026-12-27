@@ -19,7 +19,7 @@
 param([Parameter(Mandatory)][string]$Directory, [string]$StopAt, [string]$StopAtPosition, [switch]$Latest, [string]$BackupId, [string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
-Import-Module (Join-Path $PSScriptRoot 'src/BackupTools.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'src/BackupTools/BackupTools.psd1') -Force
 $config = Import-BackupConfig $ConfigPath
 $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Directory)
 $server = Restore-ToPoint $config -Directory $full -StopAt $StopAt -StopAtPosition $StopAtPosition -Latest:$Latest -BackupId $BackupId

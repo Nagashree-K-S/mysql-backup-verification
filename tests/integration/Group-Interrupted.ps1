@@ -21,9 +21,9 @@ try {
 
     # Positions that do not exist
     $end = @(Get-BackupList $config)[0].Manifest.checkpoint; $log = $end.file
-    Test-Fails 'a position beyond the end of a log is refused' { Restore 'x' @{ StopAtPosition = "${log}:99999999" } } 'has no position'
-    Test-Fails 'a log with another name is refused' { Restore 'x' @{ StopAtPosition = $log.Replace('binlog', 'other') + ":$($end.position)" } } 'is not one of the archived logs'
-    Test-Fails 'an unknown backup is refused' { Restore 'x' @{ Latest = $true; BackupId = '20200101T000000Z' } } 'no finished backup named'
+    Test-Failure 'a position beyond the end of a log is refused' { Restore 'x' @{ StopAtPosition = "${log}:99999999" } } 'has no position'
+    Test-Failure 'a log with another name is refused' { Restore 'x' @{ StopAtPosition = $log.Replace('binlog', 'other') + ":$($end.position)" } } 'is not one of the archived logs'
+    Test-Failure 'an unknown backup is refused' { Restore 'x' @{ Latest = $true; BackupId = '20200101T000000Z' } } 'no finished backup named'
 
     # A gap in the logs
     $null = Sql 'CREATE TABLE shop.before_gap (i INT)'

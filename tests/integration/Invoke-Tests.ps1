@@ -12,7 +12,7 @@ $timer = [Diagnostics.Stopwatch]::StartNew()
 Write-Host (& (Join-Path $MySqlBin 'mysqld.exe') --version)
 $running = @()
 # The longest groups come first, so that none is left to run alone at the end.
-$groups = foreach ($name in 'Restarts', 'Interrupted', 'Failures', 'Healthy', 'Recovery', 'Unusual', 'Logs') {
+$groups = foreach ($name in 'Restarts', 'Operations', 'Interrupted', 'Failures', 'Healthy', 'Recovery', 'Unusual', 'Logs') {
     while (@($running | Where-Object { -not $_.HasExited }).Count -ge $Parallel) { Start-Sleep -Milliseconds 200 }
     $output = [IO.Path]::GetTempFileName(); $errors = [IO.Path]::GetTempFileName()
     $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot "Group-$name.ps1")`" -MySqlBin `"$MySqlBin`" -ShellBin `"$ShellBin`""

@@ -17,7 +17,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
-Import-Module (Join-Path $PSScriptRoot 'src/BackupTools.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'src/BackupTools/BackupTools.psd1') -Force
 $ConfigPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfigPath)
 if (Test-Path -LiteralPath $ConfigPath) { throw "$ConfigPath already exists. Remove it first if you want to start again." }
 $admin = (Resolve-Path -LiteralPath $AdminConnection).ProviderPath
@@ -55,9 +55,13 @@ $quote = { param($text) "'" + $text.Replace("'", "''") + "'" }
     MaxLogAgeMinutes  = 60
     MinFreeGB         = 5
     Threads           = 4
+    SecondCopy        = ''
+    AlertWebhook      = ''
     Assertions        = @()
 }
 "@)
+# It may hold the alert address, which is a secret.
+Protect-Path $ConfigPath
 $null = Import-BackupConfig $ConfigPath
 $null = Invoke-Sql $tools $connection 'SELECT 1'
-Write-Host "Ready. Settings are in $ConfigPath. Next: Invoke-BackupJob.ps1"
+Write-Host "Ready. Settings are in $ConfigPath. Set SecondCopy there, then run Invoke-BackupJob.ps1"

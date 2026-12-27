@@ -13,6 +13,12 @@
     MinFreeGB         = 5
     Threads           = 4
 
+    # A folder on another disk or a network share for a second copy of verified backups and logs. '' for none.
+    SecondCopy        = ''
+    # An https address that accepts {"text": "..."}, such as an incoming webhook of Slack, Mattermost
+    # or Google Chat. Anyone who knows the address can post to it, so keep this file private. '' for none.
+    AlertWebhook      = ''
+
     # Your own checks, run on every restored copy.
     Assertions = @(
         # @{ Name = 'Wallets match the ledger'; Sql = 'SELECT COUNT(*) FROM canteen.v_wallet_mismatches'; Expected = '0' }

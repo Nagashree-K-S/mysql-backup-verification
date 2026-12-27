@@ -3,7 +3,7 @@ param([string]$MySqlBin, [string]$ShellBin)
 . (Join-Path $PSScriptRoot 'Common.ps1') $MySqlBin $ShellBin
 try {
     New-TestSource
-    Test-Fails 'a check without any backup is an error' { Test-FullBackup $config } 'no finished backup'
+    Test-Failure 'a check without any backup is an error' { Test-FullBackup $config } 'no finished backup'
     Test-That 'no backup at all is reported' ((Get-BackupStatus $config).Problems -contains 'There is no verified backup')
 
     # Grants that point at a dropped database normally stop MySQL Shell.
@@ -11,7 +11,7 @@ try {
     $null = Sql 'CREATE TABLE shop.old_engine (id INT) ENGINE = MyISAM'
     $busy = Start-Job -ArgumentList $project, $tools, $source.Connection -ScriptBlock {
         param($project, $tools, $connection)
-        Import-Module (Join-Path $project 'src/BackupTools.psm1')
+        Import-Module (Join-Path $project 'src/BackupTools/BackupTools.psd1')
         Invoke-Sql $tools $connection ("INSERT INTO shop.payments (customer_id, amount) VALUES (1, 1); UPDATE shop.customers SET note = UUID() WHERE id = 1; DO SLEEP(0.005);`n" * 20000)
     }
     $deadline = (Get-Date).AddSeconds(30)
@@ -44,8 +44,8 @@ try {
 
     # Rights and secrets
     $agent = $config.SourceConnection
-    Test-Fails 'the backup account cannot change data' { Invoke-Sql $tools $agent 'DELETE FROM shop.payments' } 'denied'
-    Test-Fails 'the backup account cannot create accounts' { Invoke-Sql $tools $agent "CREATE USER x" } 'denied'
+    Test-Failure 'the backup account cannot change data' { Invoke-Sql $tools $agent 'DELETE FROM shop.payments' } 'denied'
+    Test-Failure 'the backup account cannot create accounts' { Invoke-Sql $tools $agent "CREATE USER x" } 'denied'
     $secret = ((Get-Content $agent) -match '^password=')[0].Substring(9)
     $leaks = @(Get-ChildItem $config.BackupRoot -Recurse -File | Where-Object { $_.FullName -ne $agent -and $_.Length -lt 20MB } | Select-String -SimpleMatch $secret -List)
     Test-That 'the password is in no log, report or backup file' ($secret.Length -gt 20 -and $leaks.Count -eq 0) ($leaks.Path -join ', ')

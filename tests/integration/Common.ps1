@@ -1,8 +1,8 @@
 # Shared by the test groups. Each group gets its own MySQL source server and folder.
 param([string]$MySqlBin, [string]$ShellBin)
 $ErrorActionPreference = 'Stop'
-$project = Split-Path $PSScriptRoot
-Import-Module (Join-Path $project 'src/BackupTools.psm1') -Force
+$project = Split-Path (Split-Path $PSScriptRoot)
+Import-Module (Join-Path $project 'src/BackupTools/BackupTools.psd1') -Force
 $script:tools = [pscustomobject]@{ MySqlBin = $MySqlBin; ShellBin = $ShellBin }
 $script:folder = Join-Path ([IO.Path]::GetTempPath()) ('mbv ' + [guid]::NewGuid().ToString('N').Substring(0, 8))   # the space is deliberate
 
@@ -10,7 +10,7 @@ function Test-That([string]$Name, $Condition, [string]$Detail = '') {
     # Only a real $true passes.
     if ($Condition -is [bool] -and $Condition) { Write-Output "PASS|$Name" } else { Write-Output "FAIL|$Name. $($Detail -replace '\s+', ' ')" }
 }
-function Test-Fails([string]$Name, [scriptblock]$Action, [string]$Message) {
+function Test-Failure([string]$Name, [scriptblock]$Action, [string]$Message) {
     try { $null = & $Action 6>$null; Write-Output "FAIL|$Name. No error was raised" }
     catch { Test-That $Name ($_.Exception.Message -like "*$Message*") $_.Exception.Message }
 }

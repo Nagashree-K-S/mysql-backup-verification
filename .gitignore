@@ -1,1 +1,6 @@
+# Settings and logins of this computer
 config.psd1
+*.cnf
+
+# Downloaded by tests/integration/Install-MySql.ps1
+.mysql/

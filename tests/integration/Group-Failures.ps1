@@ -11,16 +11,16 @@ try {
 
     # Backups that must not be created
     $config.MinFreeGB = 1000000
-    Test-Fails 'too little disk space stops the backup before it starts' { New-FullBackup $config } 'Not enough disk space'
+    Test-Failure 'too little disk space stops the backup before it starts' { New-FullBackup $config } 'Not enough disk space'
     $config.MinFreeGB = 1
     $good = $config.SourceConnection
     $config.SourceConnection = Join-Path $folder 'wrong.cnf'
     Set-Content -LiteralPath $config.SourceConnection ((Get-Content $good) -replace '^password=.*$', 'password=wrong-Secret-9')
-    Test-Fails 'a wrong password stops the backup' { New-FullBackup $config } 'Access denied'
+    Test-Failure 'a wrong password stops the backup' { New-FullBackup $config } 'Access denied'
     $config.SourceConnection = $good
     Test-That 'the wrong password is not in the log' (-not (Get-ChildItem (Join-Path $config.BackupRoot 'log') | Select-String -SimpleMatch 'wrong-Secret-9' -Quiet))
     $lock = Enter-BackupLock $config 'backup'
-    Test-Fails 'two backups cannot run at once' { New-FullBackup $config } 'already running'
+    Test-Failure 'two backups cannot run at once' { New-FullBackup $config } 'already running'
     $lock.Dispose()
     Test-That 'failed attempts leave no folder' (@(Get-ChildItem (Join-Path $config.BackupRoot 'full') -Directory).Count -eq 1)
 

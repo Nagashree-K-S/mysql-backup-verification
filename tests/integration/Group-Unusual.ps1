@@ -27,7 +27,7 @@ CREATE EVENT shop.once ON SCHEDULE AT NOW() + INTERVAL 2 SECOND DO SELECT 1;
     Test-That 'a saved login exists for this test' (Test-Path $env:MYSQL_TEST_LOGIN_FILE)
     Test-That 'a saved login cannot send commands to another server' (@(Sql 'SELECT @@port')[0] -eq $source.Port)
 
-    $id = New-FullBackup $config 6>$null
+    $null = New-FullBackup $config 6>$null
     Start-Sleep -Seconds 2
     $check = Test-FullBackup $config 6>$null
     Test-That 'the backup passes' $check.Passed ($check.Problems -join '; ')
@@ -64,12 +64,12 @@ CREATE EVENT shop.once ON SCHEDULE AT NOW() + INTERVAL 2 SECOND DO SELECT 1;
     catch { Test-That 'a busy log file does not stop a job' $false $_.Exception.Message } finally { $log.Dispose() }
 
     $share = '\\localhost\' + $folder.Substring(0, 1) + '$' + $folder.Substring(2)
-    if (Test-Path -LiteralPath $share) { Test-That 'free space on a network share can be read' ((& $module { param($p) Get-FreeBytes $p } $share) -gt 0) }
+    if (Test-Path -LiteralPath $share) { Test-That 'free space on a network share can be read' ((& $module { param($p) Get-FreeSpace $p } $share) -gt 0) }
     $text = Get-Content -Raw $configPath
     foreach ($bad in 'Threads           = 0', "Threads           = 'many'") {
         $file = Join-Path $folder 'bad.psd1'
         Set-Content -LiteralPath $file ($text -replace 'Threads\s+= 4', $bad)
-        Test-Fails "the setting '$($bad -replace '\s+', ' ')' is refused" { Import-BackupConfig $file } 'Threads must be a number'
+        Test-Failure "the setting '$($bad -replace '\s+', ' ')' is refused" { Import-BackupConfig $file } 'Threads must be a number'
     }
 
     # A new server without any database of its own

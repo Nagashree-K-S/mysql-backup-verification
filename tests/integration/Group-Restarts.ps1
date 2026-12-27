@@ -24,9 +24,9 @@ try {
     $server = Restore 'restart' @{ Latest = $true }
     $tables = @(Invoke-Sql $tools $server.Connection 'SHOW TABLES FROM shop')
     Test-That 'an old backup is never combined with the new logs' ($tables -contains 'before_restart' -and -not ($tables -match '^r\d+$')) ($tables -join ', ')
-    Test-Fails 'a position in the new logs is refused for an old backup' { Restore 'x' @{ StopAtPosition = 'binlog.000015:200' } } 'No backup was finished before'
+    Test-Failure 'a position in the new logs is refused for an old backup' { Restore 'x' @{ StopAtPosition = 'binlog.000015:200' } } 'No backup was finished before'
     $now = @(Sql "SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')")[0]
-    Test-Fails 'a time after the restart is refused for an old backup' { Restore 'x' @{ StopAt = $now } } 'restarted its logs'
+    Test-Failure 'a time after the restart is refused for an old backup' { Restore 'x' @{ StopAt = $now } } 'restarted its logs'
     $check = Test-FullBackup $config -Id $second 6>$null
     Test-That 'a backup from before the restart still passes its check' $check.Passed ($check.Problems -join '; ')
 
@@ -38,7 +38,7 @@ try {
     $config.Assertions = @(@{ Name = 'Wrong on purpose'; Sql = 'SELECT 1'; Expected = '2' })
     foreach ($id in $second, $third) { $null = Test-FullBackup $config -Id $id 6>$null }
     $config.Assertions = @()
-    Test-Fails 'failed backups are not used by themselves' { Restore 'x' @{ Latest = $true } } 'name it with -BackupId'
+    Test-Failure 'failed backups are not used by themselves' { Restore 'x' @{ Latest = $true } } 'name it with -BackupId'
     $server = Restore 'named' @{ Latest = $true; BackupId = $third }
     Test-That 'but can be used by name' (@(Invoke-Sql $tools $server.Connection "SHOW TABLES FROM shop LIKE 'r20'").Count -eq 1)
 

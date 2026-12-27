@@ -1,0 +1,36 @@
+name: Release
+
+# Push a tag such as v1.0.0 to publish the version in the module manifest.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Import-PowerShellDataFile src/BackupTools/BackupTools.psd1).ModuleVersion
+          if ($env:TAG -ne "v$version") { throw "The tag is $env:TAG, but the module version is $version" }
+          $notes = [regex]::Match((Get-Content -Raw CHANGELOG.md), "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## \[|^\[|\z)").Groups[1].Value.Trim()
+          if (-not $notes) { throw "CHANGELOG.md has no entry for $version" }
+          Set-Content notes.md $notes
+          $zip = "mysql-backup-verification-$version.zip"
+          git archive --format=zip --prefix="mysql-backup-verification-$version/" -o $zip HEAD
+          if ($LASTEXITCODE) { throw 'git archive failed' }
+          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $zip" | Set-Content "$zip.sha256"
+          gh release create $env:TAG $zip "$zip.sha256" --title "Version $version" --notes-file notes.md --verify-tag
+          if ($LASTEXITCODE) { throw 'The release could not be created' }
