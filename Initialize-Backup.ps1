@@ -18,9 +18,12 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
 Import-Module (Join-Path $PSScriptRoot 'src/BackupTools.psm1') -Force
+$ConfigPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfigPath)
 if (Test-Path -LiteralPath $ConfigPath) { throw "$ConfigPath already exists. Remove it first if you want to start again." }
 $admin = (Resolve-Path -LiteralPath $AdminConnection).ProviderPath
 foreach ($path in $MySqlBin, $ShellBin) { if (-not (Test-Path -LiteralPath $path)) { throw "$path does not exist" } }
+$MySqlBin = (Resolve-Path -LiteralPath $MySqlBin).ProviderPath
+$ShellBin = (Resolve-Path -LiteralPath $ShellBin).ProviderPath
 if ((Test-Path -LiteralPath $BackupRoot) -and (Get-ChildItem -LiteralPath $BackupRoot -Force | Select-Object -First 1)) { throw "$BackupRoot is not empty" }
 
 $null = New-Item -ItemType Directory -Force -Path $BackupRoot

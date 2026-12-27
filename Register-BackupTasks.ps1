@@ -14,7 +14,8 @@ function New-JobAction([string]$Script) {
     New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot $Script)`" -ConfigPath `"$configFile`""
 }
 # StartWhenAvailable runs a job that was missed because the computer was off.
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 6)
+# Without the battery settings, Windows skips the jobs on a laptop that is not plugged in, and stops running ones.
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 6)
 $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes $LogMinutes)
 $tasks = @(
     @{ TaskName = 'MySQL backup'; Action = New-JobAction 'Invoke-BackupJob.ps1'; Trigger = New-ScheduledTaskTrigger -Daily -At $DailyAt; Text = "every day at $($DailyAt.ToString('HH:mm'))" }

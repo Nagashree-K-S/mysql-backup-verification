@@ -11,13 +11,16 @@
   UTC time. Changes from that second onwards are left out.
 .PARAMETER StopAtPosition
   Exact position, as shown by Find-LogEvent.ps1. Use this to stop just before one statement.
+.PARAMETER BackupId
+  Uses this backup, a folder name under full, instead of the newest verified one. It is used even if it
+  failed verification, so check the result yourself.
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Directory, [string]$StopAt, [string]$StopAtPosition, [switch]$Latest, [string]$ConfigPath)
+param([Parameter(Mandatory)][string]$Directory, [string]$StopAt, [string]$StopAtPosition, [switch]$Latest, [string]$BackupId, [string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
 Import-Module (Join-Path $PSScriptRoot 'src/BackupTools.psm1') -Force
 $config = Import-BackupConfig $ConfigPath
 $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Directory)
-$server = Restore-ToPoint $config -Directory $full -StopAt $StopAt -StopAtPosition $StopAtPosition -Latest:$Latest
+$server = Restore-ToPoint $config -Directory $full -StopAt $StopAt -StopAtPosition $StopAtPosition -Latest:$Latest -BackupId $BackupId
 Write-Host "Restored server: 127.0.0.1:$($server.Port), connection file $($server.Connection)"

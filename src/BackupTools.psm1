@@ -35,8 +35,14 @@ function Write-JsonFile([string]$Path, $Value) {
 function Write-BackupLog {
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Message)
     $line = "$(ConvertTo-UtcText (Get-UtcNow)) $Message"
-    [IO.File]::AppendAllText((Join-Path $Config.BackupRoot "log/$((Get-UtcNow).ToString('yyyy-MM')).log"), "$line`r`n", $script:Utf8)
     Write-Host $line
+    $path = Join-Path $Config.BackupRoot "log/$((Get-UtcNow).ToString('yyyy-MM')).log"
+    # The other scheduled task may be writing. A log line that cannot be saved must not fail a backup.
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        try { [IO.File]::AppendAllText($path, "$line`r`n", $script:Utf8); return }
+        catch [IO.IOException] { $reason = $_.Exception.Message; Start-Sleep -Milliseconds 100 }
+    }
+    Write-Warning "Could not write to ${path}: $reason"
 }
 function Protect-Path {
     # Only this Windows user, administrators and the system may read it.
@@ -58,7 +64,14 @@ function Get-FreePort {
     try { return $listener.LocalEndpoint.Port } finally { $listener.Stop() }
 }
 function Get-FreeBytes([string]$Path) {
-    return (New-Object IO.DriveInfo([IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $Path).ProviderPath))).AvailableFreeSpace
+    # DriveInfo cannot read network shares, and gives the wrong disk for one mounted in a folder.
+    if (-not ('BackupTools.Disk' -as [type])) {
+        Add-Type -Namespace BackupTools -Name Disk -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool GetDiskFreeSpaceEx(string path, out ulong available, out ulong total, out ulong free);'
+    }
+    $folder = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd('\') + '\'
+    $available = $total = $free = [uint64]0
+    if (-not [BackupTools.Disk]::GetDiskFreeSpaceEx($folder, [ref]$available, [ref]$total, [ref]$free)) { throw "Could not read the free disk space of $folder" }
+    return [long]$available
 }
 
 function Start-Native {
@@ -68,6 +81,9 @@ function Start-Native {
     # A trailing backslash before the closing quote would escape the quote.
     $info.Arguments = ($Arguments | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '\\$', '\\' -replace '"', '\"') + '"' } else { $_ } }) -join ' '
     if ($WorkingDirectory) { $info.WorkingDirectory = $WorkingDirectory }
+    # A login saved with mysql_config_editor overrides every option file, --defaults-file included. It could
+    # send commands meant for a temporary server to a live one, so the programs are pointed at a file that does not exist.
+    $info.EnvironmentVariables['MYSQL_TEST_LOGIN_FILE'] = Join-Path $PSScriptRoot 'no-saved-login'
     foreach ($key in $Environment.Keys) { $info.EnvironmentVariables[$key] = $Environment[$key] }
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -103,12 +119,22 @@ function Get-Tool($Config, [string]$Name) {
 function Invoke-Sql {
     # Passwords come from the option file, never from the command line.
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Connection, [Parameter(Mandatory)][string]$Sql)
-    $result = Invoke-Native (Get-Tool $Config mysql) @("--defaults-extra-file=$Connection", '--batch', '--skip-column-names',
+    $result = Invoke-Native (Get-Tool $Config mysql) @("--defaults-file=$Connection", '--batch', '--skip-column-names',
         '--default-character-set=utf8mb4', '--connect-timeout=10') "SET SESSION sql_mode = '';`n$Sql`n"
     if ($result.ExitCode -ne 0) { throw "MySQL error: $($result.Errors)" }
     return @($result.Output -replace "`r", '' -split "`n" | Where-Object { $_ -ne '' })
 }
 function Format-Name([string]$Name) { return '`' + $Name.Replace('`', '``') + '`' }
+function ConvertFrom-BatchText([string]$Text) {
+    # mysql --batch writes a tab, newline or backslash inside a value as \t, \n or \\.
+    return [regex]::Replace($Text, '\\(.)', { param($match)
+        switch -CaseSensitive ($match.Groups[1].Value) { 't' { "`t" } 'n' { "`n" } '0' { "`0" } default { $_ } } })
+}
+function Get-Value($Object, [string]$Name, $Default = '') {
+    # Backups made by an older version of this tool lack the newer fields.
+    $property = $Object.PSObject.Properties[$Name]
+    if ($property) { return $property.Value } else { return $Default }
+}
 
 function Import-BackupConfig {
     param([Parameter(Mandatory)][string]$Path)
@@ -128,7 +154,10 @@ function Import-BackupConfig {
         if (-not (Test-Path -LiteralPath $config[$key])) { throw "$key does not exist: $($config[$key])" }
         $config[$key] = (Resolve-Path -LiteralPath $config[$key]).ProviderPath
     }
-    if ($config.KeepVerified -lt 1) { throw 'KeepVerified must be at least 1' }
+    foreach ($limit in @('KeepVerified', 1), @('Threads', 1), @('MaxBackupAgeHours', 0), @('MaxLogAgeMinutes', 0), @('MinFreeGB', 0)) {
+        $value = $config[$limit[0]]
+        if ($value -isnot [ValueType] -or $value -is [bool] -or $value -lt $limit[1]) { throw "$($limit[0]) must be a number, at least $($limit[1])" }
+    }
     foreach ($assertion in $config.Assertions) {
         foreach ($key in 'Name', 'Sql', 'Expected') { if (-not $assertion.ContainsKey($key)) { throw "Each assertion needs Name, Sql and Expected" } }
     }
@@ -165,6 +194,19 @@ function Get-LogPosition($Config, [string]$Connection) {
     return [pscustomobject]@{ File = $fields[0]; Position = [long]$fields[1]; Statement = $statement }
 }
 
+function Get-ArchiveFolder {
+    # The logs that continue a backup. When the source restarts its logs, the names begin again at 000001, so
+    # the old folder is set aside as <uuid>-reset-<time>. A backup finished before that time belongs to it, and
+    # must never be combined with the new logs of the same name.
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Manifest)
+    $uuid = $Manifest.variables.server_uuid
+    $root = Join-Path $Config.BackupRoot 'binlog'
+    $finished = (ConvertFrom-UtcText $Manifest.finishedUtc).ToString('yyyyMMddTHHmmssZ')
+    $aside = @(Get-ChildItem -LiteralPath $root -Directory -Filter "$uuid-reset-*" | Where-Object { $_.Name.Substring("$uuid-reset-".Length) -ge $finished } | Sort-Object Name)
+    if ($aside.Count) { return $aside[0].FullName }
+    return Join-Path $root $uuid
+}
+
 function Copy-BinaryLog {
     # Closes the current binary log and copies every finished one that is not in the archive yet.
     param([Parameter(Mandatory)]$Config, [switch]$Always)
@@ -189,7 +231,9 @@ function Copy-BinaryLog {
         $open = ConvertTo-LogNumber $current.File
         $logs = @(Invoke-Sql $Config $source 'SHOW BINARY LOGS' | ForEach-Object {
             $fields = $_.Split("`t")
-            [pscustomobject]@{ Name = $fields[0]; Bytes = [long]$fields[1]; Number = (ConvertTo-LogNumber $fields[0]).Number }
+            # An encrypted log has a 512-byte header on the server that the decrypted copy does not have.
+            $header = if ($fields.Count -gt 2 -and $fields[2] -eq 'Yes') { 512 } else { 0 }
+            [pscustomobject]@{ Name = $fields[0]; Bytes = [long]$fields[1] - $header; Number = (ConvertTo-LogNumber $fields[0]).Number }
         } | Where-Object { $_.Number -lt $open.Number } | Sort-Object Number)
 
         # A name we already have with another size means RESET was run on the source.
@@ -210,7 +254,7 @@ function Copy-BinaryLog {
             if (Test-Path -LiteralPath $incoming) { Remove-Item -LiteralPath $incoming -Recurse -Force }
             $null = New-Item -ItemType Directory -Path $incoming
             foreach ($log in $missing) {
-                $result = Invoke-Native (Get-Tool $Config mysqlbinlog) @("--defaults-extra-file=$source", '--read-from-remote-server', '--raw', "--result-file=$incoming\", $log.Name)
+                $result = Invoke-Native (Get-Tool $Config mysqlbinlog) @("--defaults-file=$source", '--read-from-remote-server', '--raw', "--result-file=$incoming\", $log.Name)
                 $copy = Join-Path $incoming $log.Name
                 if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $copy)) { throw "Could not copy $($log.Name): $($result.Errors)" }
                 if ((Get-Item -LiteralPath $copy).Length -ne $log.Bytes) { throw "The copy of $($log.Name) has the wrong size" }
@@ -229,9 +273,9 @@ function Copy-BinaryLog {
 
 function Get-LogChain {
     # The archived logs from one file to another, or an error if any is missing.
-    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Uuid, [Parameter(Mandatory)][string]$From, [string]$To)
-    $archive = Join-Path $Config.BackupRoot "binlog/$Uuid"
+    param([Parameter(Mandatory)][string]$Archive, [Parameter(Mandatory)][string]$From, [string]$To)
     $first = ConvertTo-LogNumber $From
+    if ($To -and (ConvertTo-LogNumber $To).Base -ne $first.Base) { throw "$To is not one of the archived logs, which are named $($first.Base).000001 and so on" }
     $have = @{}
     if (Test-Path -LiteralPath $archive) {
         foreach ($file in Get-ChildItem -LiteralPath $archive -File | Where-Object Name -Match '\.\d{6,}$') {
@@ -241,10 +285,13 @@ function Get-LogChain {
     }
     $last = if ($To) { (ConvertTo-LogNumber $To).Number } elseif ($have.Count) { [long]($have.Keys | Measure-Object -Maximum).Maximum } else { $first.Number }
     $chain = for ($number = $first.Number; $number -le $last; $number++) {
-        if (-not $have.ContainsKey($number)) { throw "Binary log $($first.Base).$($number.ToString('000000')) is missing from the archive, so changes after it cannot be recovered" }
+        if (-not $have.ContainsKey($number)) {
+            $end = if ($number -gt $first.Number) { $name = $have[$number - 1]; " The last position that can be reached is ${name}:$((Get-Item -LiteralPath (Join-Path $Archive $name)).Length)." }
+            throw "Binary log $($first.Base).$($number.ToString('000000')) is missing from the archive, so changes after it cannot be recovered.$end"
+        }
         $have[$number]
     }
-    return [pscustomobject]@{ Folder = $archive; Files = @($chain) }
+    return [pscustomobject]@{ Folder = $Archive; Files = @($chain) }
 }
 
 function Invoke-LogReplay {
@@ -262,7 +309,7 @@ function Invoke-LogReplay {
         if ($StopTime) { $arguments += "--stop-datetime=$StopTime" }
         # mysqlbinlog reads times in the local zone, so TZ makes that UTC.
         $reader = Start-Native (Get-Tool $Config mysqlbinlog) ($arguments + $files) $Chain.Folder @{ TZ = 'UTC0' }
-        $writer = Start-Native (Get-Tool $Config mysql) @("--defaults-extra-file=$Connection", '--binary-mode', '--max-allowed-packet=1G') $null @{}
+        $writer = Start-Native (Get-Tool $Config mysql) @("--defaults-file=$Connection", '--binary-mode', '--max-allowed-packet=1G') $null @{}
         try {
             $reader.StandardInput.Close()
             $readerErrors = $reader.StandardError.ReadToEndAsync()
@@ -337,21 +384,63 @@ function Stop-IsolatedServer {
     if ($RemoveFiles) { Remove-Item -LiteralPath $Server.Directory -Recurse -Force }
 }
 
+function Remove-Leftover($Config) {
+    # What a killed job or a power cut left behind. Only called while holding the backup lock, so none of it is in use.
+    foreach ($folder in Get-ChildItem -LiteralPath (Join-Path $Config.BackupRoot 'work') -Directory | Where-Object Name -Match '^verify-\d{8}T\d{6}Z-[0-9a-f]{6}$') {
+        try {
+            # The temporary server can outlive the job. Its own login is used, so no other server can be stopped.
+            $connection = Join-Path $folder.FullName 'client.cnf'
+            $pidFile = Join-Path $folder.FullName 'mysqld.pid'
+            if ((Test-Path -LiteralPath $connection) -and (Test-Path -LiteralPath $pidFile)) {
+                $process = Get-Process -Id ([int](Get-Content -LiteralPath $pidFile -TotalCount 1)) -ErrorAction SilentlyContinue | Where-Object ProcessName -EQ 'mysqld'
+                try { $null = Invoke-Sql $Config $connection 'SHUTDOWN'; if ($process) { $null = $process.WaitForExit(60000) } } catch { Write-Verbose $_.Exception.Message }
+            }
+            Remove-Item -LiteralPath $folder.FullName -Recurse -Force
+            Write-BackupLog $Config "Removed $($folder.Name), left by an interrupted check"
+        } catch { Write-BackupLog $Config "Warning: could not remove $($folder.FullName). $($_.Exception.Message)" }
+    }
+    foreach ($folder in Get-ChildItem -LiteralPath (Join-Path $Config.BackupRoot 'full') -Directory | Where-Object Name -Match '^\d{8}T\d{6}Z\.partial$') {
+        try { Remove-Item -LiteralPath $folder.FullName -Recurse -Force; Write-BackupLog $Config "Removed $($folder.Name), left by an interrupted backup" }
+        catch { Write-BackupLog $Config "Warning: could not remove $($folder.FullName). $($_.Exception.Message)" }
+    }
+}
+
 # ---------------------------------------------------------------- fingerprint
 
 function Get-Inventory($Config, [string]$Connection) {
     # Definitions are hashed, so a changed procedure or view is noticed as well.
     $s = $script:SystemSchemas
+    $a = $script:SystemAccounts
+    $global = ('Select Insert Update Delete Create Drop Reload Shutdown Process File Grant References Index Alter Show_db Super Create_tmp_table Lock_tables Execute Repl_slave Repl_client Create_view Show_view Create_routine Alter_routine Create_user Event Trigger Create_tablespace Create_role Drop_role' -split ' ' | ForEach-Object { "${_}_priv" }) -join ', '
+    $schema = ('Select Insert Update Delete Create Drop Grant References Index Alter Create_tmp_table Lock_tables Create_view Show_view Create_routine Alter_routine Execute Event Trigger' -split ' ' | ForEach-Object { "${_}_priv" }) -join ', '
     return @(Invoke-Sql $Config $Connection @"
 SET SESSION group_concat_max_len = 1000000;
 SELECT CONCAT('view ', table_schema, '.', table_name, ' ', MD5(view_definition)) FROM information_schema.views WHERE table_schema NOT IN ($s)
 UNION ALL SELECT CONCAT(LOWER(routine_type), ' ', routine_schema, '.', routine_name, ' ', MD5(routine_definition), ' ', definer) FROM information_schema.routines WHERE routine_schema NOT IN ($s)
 UNION ALL SELECT CONCAT('trigger ', trigger_schema, '.', trigger_name, ' ', MD5(action_statement), ' ', definer) FROM information_schema.triggers WHERE trigger_schema NOT IN ($s)
 UNION ALL SELECT CONCAT('event ', event_schema, '.', event_name, ' ', MD5(event_definition), ' ', definer) FROM information_schema.events WHERE event_schema NOT IN ($s)
+    AND NOT (on_completion = 'NOT PRESERVE' AND (event_type = 'ONE TIME' OR ends IS NOT NULL))  -- MySQL deletes these by itself when they expire
 UNION ALL SELECT CONCAT('index ', table_schema, '.', table_name, '.', index_name, ' ', GROUP_CONCAT(COALESCE(column_name, expression) ORDER BY seq_in_index))
     FROM information_schema.statistics WHERE table_schema NOT IN ($s) GROUP BY table_schema, table_name, index_name
 UNION ALL SELECT CONCAT('foreign key ', constraint_schema, '.', table_name, '.', constraint_name) FROM information_schema.referential_constraints WHERE constraint_schema NOT IN ($s)
-UNION ALL SELECT CONCAT('account ', user, '@', host) FROM mysql.user WHERE user NOT IN ($($script:SystemAccounts))
+UNION ALL SELECT CONCAT('account ', user, '@', host) FROM mysql.user WHERE user NOT IN ($a)
+UNION ALL SELECT CONCAT('columns ', table_schema, '.', table_name, ' ', MD5(GROUP_CONCAT(CONCAT_WS('|', column_name,
+        REGEXP_REPLACE(column_type, '^((tiny|small|medium|big)?int|year)[(][0-9]+[)]', '`$1'),  -- a display width from an old version is not kept
+        is_nullable, COALESCE(column_default, '-'), extra, COALESCE(collation_name, '-')) ORDER BY ordinal_position SEPARATOR ',')))
+    FROM information_schema.columns JOIN information_schema.tables USING (table_schema, table_name)
+    WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ($s) GROUP BY table_schema, table_name
+UNION ALL SELECT CONCAT('grants ', user, '@', host, ' login ', MD5(CONCAT_WS('|', plugin, authentication_string, account_locked))) FROM mysql.user WHERE user NOT IN ($a)
+UNION ALL SELECT CONCAT('grants ', user, '@', host, ' global ', MD5(CONCAT_WS('|', $global, COALESCE(user_attributes->>'$.Restrictions', '-')))) FROM mysql.user WHERE user NOT IN ($a)
+UNION ALL SELECT CONCAT('grants ', user, '@', host, ' ', priv, ' ', with_grant_option) FROM mysql.global_grants WHERE user NOT IN ($a)
+UNION ALL SELECT CONCAT('grants ', user, '@', host, ' on ', db, ' ', MD5(CONCAT_WS('|', $schema))) FROM mysql.db WHERE user NOT IN ($a)
+UNION ALL SELECT CONCAT('grants ', p.user, '@', p.host, ' on ', p.db, '.', p.table_name, ' ', p.table_priv, ' ', p.column_priv) FROM mysql.tables_priv p
+    JOIN information_schema.tables t ON t.table_schema = p.db AND t.table_name = p.table_name WHERE p.user NOT IN ($a) AND p.db NOT IN ($s)
+UNION ALL SELECT CONCAT('grants ', p.user, '@', p.host, ' on ', p.db, '.', p.table_name, '.', p.column_name, ' ', p.column_priv) FROM mysql.columns_priv p
+    JOIN information_schema.columns c ON c.table_schema = p.db AND c.table_name = p.table_name AND c.column_name = p.column_name WHERE p.user NOT IN ($a) AND p.db NOT IN ($s)
+UNION ALL SELECT CONCAT('grants ', p.user, '@', p.host, ' on ', LOWER(p.routine_type), ' ', p.db, '.', p.routine_name, ' ', p.proc_priv) FROM mysql.procs_priv p
+    JOIN information_schema.routines r ON r.routine_schema = p.db AND r.routine_name = p.routine_name AND r.routine_type = p.routine_type WHERE p.user NOT IN ($a) AND p.db NOT IN ($s)
+UNION ALL SELECT CONCAT('grants ', to_user, '@', to_host, ' role ', from_user, '@', from_host, ' ', with_admin_option) FROM mysql.role_edges
+UNION ALL SELECT CONCAT('grants ', user, '@', host, ' default role ', default_role_user, '@', default_role_host) FROM mysql.default_roles
 ORDER BY 1
 "@)
 }
@@ -362,7 +451,7 @@ function Get-TextComparedTable($Config, [string]$Connection) {
     #   FLOAT keeps only about six digits.
     #   JSON holds dates and decimals in a typed form that returns as a string or a double.
     $sql = @'
-SELECT CONCAT_WS('|::|', table_schema, table_name, data_type, column_name)
+SELECT CONCAT_WS('|::|', table_schema, table_name, data_type, column_name, (table_schema, table_name) IN (SELECT table_schema, table_name FROM information_schema.statistics WHERE index_name = 'PRIMARY'))
 FROM information_schema.columns JOIN information_schema.tables USING (table_schema, table_name)
 WHERE table_type = 'BASE TABLE' AND table_schema NOT IN (SYSTEM_SCHEMAS)
   AND (table_schema, table_name) IN (SELECT table_schema, table_name FROM information_schema.columns WHERE data_type IN ('float', 'json'))
@@ -370,9 +459,9 @@ ORDER BY table_schema, table_name, ordinal_position
 '@
     $tables = @{}
     foreach ($row in @(Invoke-Sql $Config $Connection $sql.Replace('SYSTEM_SCHEMAS', $script:SystemSchemas))) {
-        $schema, $table, $type, $column = $row -split '\|::\|'
+        $schema, $table, $type, $column, $keyed = $row -split '\|::\|' | ForEach-Object { ConvertFrom-BatchText $_ }
         $name = "$(Format-Name $schema).$(Format-Name $table)"
-        if (-not $tables.ContainsKey($name)) { $tables[$name] = [pscustomobject]@{ Columns = @(); Values = @(); Sql = '' } }
+        if (-not $tables.ContainsKey($name)) { $tables[$name] = [pscustomobject]@{ Columns = @(); Values = @(); Sql = ''; HasKey = $keyed -eq '1' } }
         $quoted = Format-Name $column
         if ($type -eq 'float') { $tables[$name].Columns += $column }
         $tables[$name].Values += if ($type -in 'float', 'double', 'decimal') { "COALESCE(CAST($quoted AS CHAR), '-')" }
@@ -394,7 +483,8 @@ function Get-Fingerprint {
     $listSql = "SELECT CONCAT(table_schema, CHAR(9), table_name) FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ($($script:SystemSchemas)) ORDER BY table_schema, table_name;"
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $list = @(Invoke-Sql $Config $Connection $listSql.Replace('CHAR(9)', "'|::|'"))
-        $names = @($list | ForEach-Object { $parts = $_ -split '\|::\|'; "$(Format-Name $parts[0]).$(Format-Name $parts[1])" })
+        $names = @($list | ForEach-Object { $parts = @($_ -split '\|::\|' | ForEach-Object { ConvertFrom-BatchText $_ }); "$(Format-Name $parts[0]).$(Format-Name $parts[1])" })
+        $before = Get-Inventory $Config $Connection
         $sql = New-Object Text.StringBuilder
         if ($AtPosition) {
             $status = (Get-LogPosition $Config $Connection).Statement
@@ -415,12 +505,14 @@ function Get-Fingerprint {
             [pscustomobject]@{ name = $names[$i]; checksum = $lines[$offset + 2 * $i].Split("`t")[-1]; rows = [long]$lines[$offset + 2 * $i + 1] }
         })
         $changed = Compare-Object $list @(Invoke-Sql $Config $Connection $listSql.Replace('CHAR(9)', "'|::|'")) -SyncWindow 0
+        # The snapshot does not cover definitions and accounts. The same list before and after means it fits the snapshot.
+        if (-not $changed) { $changed = Compare-Object $before $inventory }
         if (-not $changed -and -not ($tables | Where-Object checksum -EQ 'NULL')) {
             $position = if ($AtPosition) { $f = $lines[0].Split("`t"); [pscustomobject]@{ file = $f[0]; position = [long]$f[1] } }
             return [pscustomobject]@{ position = $position; tables = $tables; objects = $inventory }
         }
     }
-    throw 'Tables were being created or dropped during three attempts to record checksums. Run the backup when no deployment is active.'
+    throw 'Tables, accounts or other definitions were being changed during three attempts to record checksums. Run the backup when no deployment is active.'
 }
 
 function Compare-Fingerprint($Expected, $Actual) {
@@ -435,7 +527,10 @@ function Compare-Fingerprint($Expected, $Actual) {
         elseif ("$($table.checksum)" -ne "$($other.checksum)") { $problems.Add("Table $($table.name) has different contents") }
     }
     foreach ($name in $found.Keys) { $problems.Add("Table $name was not in the source") }
-    foreach ($difference in @(Compare-Object @($Expected.objects) @($Actual.objects))) {
+    $objects = @($Actual.objects)
+    # Backups in the first format did not record columns and grants.
+    if ($Expected.format -lt 2) { $objects = @($objects -notmatch '^(columns|grants) ') }
+    foreach ($difference in @(Compare-Object @($Expected.objects) $objects)) {
         $text = if ($difference.SideIndicator -eq '<=') { 'Missing or different' } else { 'Unexpected' }
         $problems.Add("${text}: $($difference.InputObject)")
     }
@@ -456,18 +551,35 @@ function Get-BackupList {
     }
 }
 
+function Get-BrokenView($Config, [string]$Connection) {
+    # Views on tables or columns that no longer exist. MySQL keeps them, but refuses to create them again.
+    # It marks a view the same way when only its definer is missing. Such a view can be restored.
+    return @(Invoke-Sql $Config $Connection @"
+SELECT CONCAT_WS('|::|', v.table_schema, v.table_name, v.definer, v.view_definition) FROM information_schema.views v JOIN information_schema.tables t USING (table_schema, table_name)
+WHERE t.table_schema NOT IN ($($script:SystemSchemas)) AND t.table_comment LIKE '%references invalid table%'
+  AND (v.definer IN (SELECT CONCAT(user, '@', host) FROM mysql.user)
+    OR EXISTS (SELECT 1 FROM information_schema.view_table_usage u LEFT JOIN information_schema.tables x ON x.table_schema = u.table_schema AND x.table_name = u.table_name
+               WHERE u.view_schema = v.table_schema AND u.view_name = v.table_name AND x.table_name IS NULL))
+"@ | ForEach-Object {
+        $schema, $name, $definer, $definition = $_ -split '\|::\|', 4 | ForEach-Object { ConvertFrom-BatchText $_ }
+        [pscustomobject]@{ Name = "$schema.$name"; Quoted = "$(Format-Name $schema).$(Format-Name $name)"; Definer = $definer; Definition = $definition }
+    })
+}
+
 function New-FullBackup {
     param([Parameter(Mandatory)]$Config)
     $lock = Enter-BackupLock $Config 'backup'
     $partial = $null
     try {
+        Remove-Leftover $Config
         $source = $Config.SourceConnection
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $null = Get-LogPosition $Config $source   # stops early if binary logging is off
         $variables = [ordered]@{}
-        foreach ($line in Invoke-Sql $Config $source "SHOW GLOBAL VARIABLES WHERE variable_name IN ('server_uuid','version','lower_case_table_names','character_set_server','collation_server','sql_mode','binlog_format','binlog_expire_logs_seconds')") {
+        foreach ($line in Invoke-Sql $Config $source "SHOW GLOBAL VARIABLES WHERE variable_name IN ('server_uuid','version','lower_case_table_names','character_set_server','collation_server','sql_mode','binlog_format','binlog_expire_logs_seconds','innodb_page_size','partial_revokes')") {
             $name, $value = $line.Split("`t"); $variables[$name] = $value
         }
+        $variables.native_password = @(Invoke-Sql $Config $source "SELECT COUNT(*) FROM information_schema.plugins WHERE plugin_name = 'mysql_native_password' AND plugin_status = 'ACTIVE'")[0]
         $dataBytes = [long]@(Invoke-Sql $Config $source "SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.tables WHERE table_type = 'BASE TABLE'")[0]
         $needed = $dataBytes + [long]($Config.MinFreeGB * 1GB)
         $free = Get-FreeBytes $Config.BackupRoot
@@ -478,8 +590,17 @@ function New-FullBackup {
         if ($engines) { $warnings.Add("Not InnoDB, so a consistent copy is not guaranteed: $($engines -join ', ')") }
         $byText = Get-TextComparedTable $Config $source
         foreach ($name in $byText.Keys | Where-Object { $byText[$_].Columns }) { $warnings.Add("$name stores FLOAT values ($($byText[$name].Columns -join ', ')). A dump keeps about 6 digits of them. Use DOUBLE or DECIMAL if exact values matter.") }
+        foreach ($name in $byText.Keys | Where-Object { $byText[$_].Columns -and -not $byText[$_].HasKey }) { $warnings.Add("$name has FLOAT values and no primary key. Rows changed after the backup cannot be found again, so recovery past such a change fails. Add a primary key.") }
+        $broken = @(Get-BrokenView $Config $source)
+        if ($broken.Count) { $warnings.Add("Views that use missing tables or columns cannot be restored and were left out: $($broken.Name -join ', '). Their text is in broken-views.sql") }
         if ($variables.binlog_format -ne 'ROW') { $warnings.Add("binlog_format is $($variables.binlog_format). ROW is needed for exact recovery.") }
         if ([long]$variables.binlog_expire_logs_seconds -gt 0 -and [long]$variables.binlog_expire_logs_seconds -lt 86400) { $warnings.Add('The source deletes binary logs after less than one day') }
+
+        # A gap or restart in the logs spoils older backups, not this one, which is the cure. So it is reported and the backup goes on.
+        try { $null = Copy-BinaryLog $Config } catch {
+            if ($_.Exception.Message -notlike '*Take a new full backup now*') { throw }
+            $warnings.Add("Older backups cannot be rolled forward to now. $($_.Exception.Message -replace ' Take a new full backup now.*$', '')")
+        }
 
         $started = Get-UtcNow
         $id = $started.ToString('yyyyMMddTHHmmssZ')
@@ -489,8 +610,13 @@ function New-FullBackup {
         Write-BackupLog $Config "Backup $id started"
 
         # Grants that point at dropped objects would make the dump fail, so they are left out and reported.
-        $script = "util.dumpInstance($(("$partial/dump").Replace('\', '/') | ConvertTo-Json), {threads: $([int]$Config.Threads), showProgress: false, compatibility: ['strip_invalid_grants']})"
-        $dump = Invoke-Native (Get-Tool $Config mysqlsh) @("--defaults-extra-file=$source", '--js') $script $null @{ MYSQLSH_USER_CONFIG_HOME = (Join-Path $Config.BackupRoot 'work') }
+        $exclude = ''
+        if ($broken.Count) {
+            $exclude = ", excludeTables: $(ConvertTo-Json @($broken.Quoted) -Compress)"
+            Write-TextFile "$partial/broken-views.sql" (($broken | ForEach-Object { "-- Definer: $($_.Definer -replace '\s', ' ')`nCREATE VIEW $($_.Quoted) AS $($_.Definition);`n" }) -join "`n")
+        }
+        $script = "util.dumpInstance($(("$partial/dump").Replace('\', '/') | ConvertTo-Json), {threads: $([int]$Config.Threads), showProgress: false, compatibility: ['strip_invalid_grants']$exclude})"
+        $dump = Invoke-Native (Get-Tool $Config mysqlsh) @("--defaults-file=$source", '--js') $script $null @{ MYSQLSH_USER_CONFIG_HOME = (Join-Path $Config.BackupRoot 'work') }
         if ($dump.ExitCode -ne 0 -or -not (Test-Path -LiteralPath "$partial/dump/@.done.json")) {
             throw "The dump failed: $((@("$($dump.Errors)`n$($dump.Output)" -split "`n" | Where-Object { $_ -match 'ERROR|Util\.|MySQL Error' } | Select-Object -Last 3) -join ' ').Trim())"
         }
@@ -500,6 +626,7 @@ function New-FullBackup {
         if (-not $about.consistent) { throw 'MySQL Shell could not make a consistent dump' }
 
         $fingerprint = Get-Fingerprint $Config $source -AtPosition
+        $objects = @($fingerprint.objects | Where-Object { $object = $_; -not ($broken | Where-Object { $object.StartsWith("view $($_.Name) ") }) })
         $null = Copy-BinaryLog $Config -Always
 
         $root = (Resolve-Path -LiteralPath $partial).ProviderPath
@@ -507,10 +634,10 @@ function New-FullBackup {
             [ordered]@{ path = $_.FullName.Substring($root.Length + 1).Replace('\', '/'); bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
         })
         Write-JsonFile "$partial/manifest.json" ([ordered]@{
-            format = 1; id = $id; startedUtc = ConvertTo-UtcText $started; finishedUtc = ConvertTo-UtcText (Get-UtcNow)
+            format = 2; id = $id; startedUtc = ConvertTo-UtcText $started; finishedUtc = ConvertTo-UtcText (Get-UtcNow)
             seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 1); dataBytes = $dataBytes; backupBytes = [long]($files | ForEach-Object { $_.bytes } | Measure-Object -Sum).Sum
             variables = $variables; startLog = [ordered]@{ file = $about.binlogFile; position = [long]$about.binlogPosition }
-            checkpoint = $fingerprint.position; tables = $fingerprint.tables; objects = $fingerprint.objects
+            checkpoint = $fingerprint.position; tables = $fingerprint.tables; objects = $objects
             warnings = @($warnings); files = $files
         })
         # The final name appears only when everything above has worked.
@@ -558,12 +685,15 @@ lower_case_table_names=$($v.lower_case_table_names)
 character-set-server=$($v.character_set_server)
 collation-server=$($v.collation_server)
 sql_mode=$($v.sql_mode)
+innodb_page_size=$(Get-Value $v 'innodb_page_size' 16384)
+partial_revokes=$(Get-Value $v 'partial_revokes' 'OFF')
+$(if ((Get-Value $v 'native_password' '0') -ne '0') { 'loose-mysql_native_password=ON' })
 "@
     try {
         $dump = (Join-Path $Backup.Path 'dump').Replace('\', '/') | ConvertTo-Json
         # No progress file: it would be written into the backup and change it.
         $script = "util.loadDump($dump, {threads: $([int]$Config.Threads), loadUsers: true, progressFile: '', showProgress: false})"
-        $load = Invoke-Native (Get-Tool $Config mysqlsh) @("--defaults-extra-file=$($server.Connection)", '--js') $script $null @{ MYSQLSH_USER_CONFIG_HOME = $server.Directory }
+        $load = Invoke-Native (Get-Tool $Config mysqlsh) @("--defaults-file=$($server.Connection)", '--js') $script $null @{ MYSQLSH_USER_CONFIG_HOME = $server.Directory }
         if ($load.ExitCode -ne 0) {
             throw "Loading the dump failed: $((@("$($load.Errors)`n$($load.Output)" -split "`n" | Where-Object { $_ -match 'ERROR|Util\.' } | Select-Object -Last 3) -join ' ').Trim())"
         }
@@ -577,6 +707,7 @@ function Test-FullBackup {
     $lock = Enter-BackupLock $Config 'backup'
     $server = $null
     try {
+        Remove-Leftover $Config
         $backup = @(Get-BackupList $Config | Where-Object { -not $Id -or $_.Id -eq $Id }) | Select-Object -Last 1
         if (-not $backup) { throw "There is no finished backup$(if ($Id) { " named $Id" })" }
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -585,7 +716,7 @@ function Test-FullBackup {
             $problems = @(Test-BackupFile $backup)
             if (-not $problems) {
                 $m = $backup.Manifest
-                $chain = Get-LogChain $Config $m.variables.server_uuid $m.startLog.file $m.checkpoint.file
+                $chain = Get-LogChain (Get-ArchiveFolder $Config $m) $m.startLog.file $m.checkpoint.file
                 $server = Restore-FullBackup $Config $backup (Join-Path $Config.BackupRoot "work/verify-$($backup.Id)-$([guid]::NewGuid().ToString('N').Substring(0, 6))")
                 if ($m.startLog.file -ne $m.checkpoint.file -or [long]$m.startLog.position -ne [long]$m.checkpoint.position) {
                     Invoke-LogReplay $Config $server.Connection $chain $m.startLog.position -StopPosition $m.checkpoint.position
@@ -611,9 +742,14 @@ function Test-FullBackup {
 
 function Restore-ToPoint {
     # Rebuilds the database as it was at a moment, on a new server. The source is never changed.
-    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Directory, [string]$StopAt, [string]$StopAtPosition, [switch]$Latest)
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Directory, [string]$StopAt, [string]$StopAtPosition, [switch]$Latest, [string]$BackupId)
     if (@($StopAt, $StopAtPosition | Where-Object { $_ }).Count + [int][bool]$Latest -ne 1) { throw 'Give exactly one of -StopAt, -StopAtPosition or -Latest' }
     $backups = @(Get-BackupList $Config)
+    $current = if ($backups.Count) { Join-Path $Config.BackupRoot "binlog/$($backups[-1].Manifest.variables.server_uuid)" }
+    if ($BackupId) {
+        $backups = @($backups | Where-Object Id -EQ $BackupId)
+        if (-not $backups.Count) { throw "There is no finished backup named $BackupId" }
+    }
     $stopTime = $null; $stopFile = $null; $stopPosition = $null
     if ($StopAt) {
         $moment = ConvertFrom-UtcText $StopAt
@@ -623,6 +759,8 @@ function Restore-ToPoint {
         if ($StopAtPosition -notmatch '^(.+\.\d{6,}):(\d+)$') { throw 'Give a position in the form binlog.000012:345' }
         $stopFile = $Matches[1]; $stopPosition = [long]$Matches[2]
         $stopNumber = (ConvertTo-LogNumber $stopFile).Number
+        # A position means the current logs, as shown by Find-LogEvent, unless a backup from before a restart is named.
+        if (-not $BackupId) { $backups = @($backups | Where-Object { (Get-ArchiveFolder $Config $_.Manifest) -eq $current }) }
         $backups = @($backups | Where-Object {
             $n = (ConvertTo-LogNumber $_.Manifest.startLog.file).Number
             $n -lt $stopNumber -or ($n -eq $stopNumber -and [long]$_.Manifest.startLog.position -le $stopPosition) })
@@ -631,17 +769,25 @@ function Restore-ToPoint {
     # A backup that has proved itself is better than a newer one that has not.
     $good = @($backups | Where-Object Verified)
     $usable = @($backups | Where-Object { -not $_.Verification })
-    $backup = if ($good.Count) { $good[-1] } elseif ($usable.Count) { $usable[-1] } else { throw 'Every backup before that point has failed verification' }
-    if (-not $backup.Verified) { Write-BackupLog $Config "Warning: $($backup.Id) has not been verified" }
+    $backup = if ($BackupId) { $backups[0] } elseif ($good.Count) { $good[-1] } elseif ($usable.Count) { $usable[-1] }
+        else { throw "Every backup before that point has failed verification: $($backups.Id -join ', '). The reasons are in the report. To use one anyway, name it with -BackupId." }
+    if (-not $backup.Verified) { Write-BackupLog $Config "Warning: $($backup.Id) $(if ($backup.Verification) { "failed verification: $(@($backup.Verification.problems) -join '; ')" } else { 'has not been verified' })" }
     $damage = @(Test-BackupFile $backup)
     if ($damage) { throw "Backup $($backup.Id) cannot be used: $($damage -join '; ')" }
 
-    $uuid = $backup.Manifest.variables.server_uuid
-    if ($StopAt) {
-        $state = Read-JsonFile (Join-Path $Config.BackupRoot "binlog/$uuid/state.json")
-        if ($moment -gt (ConvertFrom-UtcText $state.copiedThroughUtc)) { throw "The archived logs only reach $($state.copiedThroughUtc). Run Copy-BinaryLogs.ps1 first, or use -Latest." }
+    $archive = Get-ArchiveFolder $Config $backup.Manifest
+    $restarted = $archive -like '*-reset-*'
+    $state = Join-Path $archive 'state.json'
+    $reached = if (Test-Path -LiteralPath $state) { (Read-JsonFile $state).copiedThroughUtc } else { $null }
+    if ($StopAt -and (-not $reached -or $moment -gt (ConvertFrom-UtcText $reached))) {
+        throw "The archived logs only reach $(if ($reached) { $reached } else { 'the backup itself' }). $(if ($restarted) { 'The source restarted its logs after that, so nothing later can be added to this backup.' } else { 'Run Copy-BinaryLogs.ps1 first, or use -Latest.' })"
     }
-    $chain = Get-LogChain $Config $uuid $backup.Manifest.startLog.file $stopFile
+    if ($Latest -and $restarted) { Write-BackupLog $Config "Warning: the source restarted its logs after $($backup.Id), so this restore ends at $reached" }
+    $chain = Get-LogChain $archive $backup.Manifest.startLog.file $stopFile
+    if ($stopFile) {
+        $size = (Get-Item -LiteralPath (Join-Path $archive $chain.Files[-1])).Length
+        if ($stopPosition -lt 4 -or $stopPosition -gt $size) { throw "$stopFile has no position $stopPosition. It ends at $size." }
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     Write-BackupLog $Config "Restoring $($backup.Id) with $($chain.Files.Count) binary log(s)"
     $server = Restore-FullBackup $Config $backup $Directory
@@ -659,8 +805,14 @@ function Find-LogEvent {
     if ($IncludeRows) { $options += '--verbose' }
     $from = if ($Since) { ConvertFrom-UtcText $Since } else { $null }
     if ($from) { $options += "--start-datetime=$($from.ToString('yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture))" }
-    $uuid = @(Invoke-Sql $Config $Config.SourceConnection 'SELECT @@server_uuid')[0]
+    try { $uuid = @(Invoke-Sql $Config $Config.SourceConnection 'SELECT @@server_uuid')[0] } catch {
+        # The source may be down, which is when a search matters most.
+        $newest = @(Get-BackupList $Config) | Select-Object -Last 1
+        if (-not $newest) { throw }
+        $uuid = $newest.Manifest.variables.server_uuid
+    }
     $archive = Join-Path $Config.BackupRoot "binlog/$uuid"
+    if (-not (Test-Path -LiteralPath $archive)) { throw "No binary logs are archived in $archive" }
     foreach ($file in Get-ChildItem -LiteralPath $archive -File | Where-Object Name -Match '\.\d{6,}$' | Sort-Object { (ConvertTo-LogNumber $_.Name).Number }) {
         $reader = Start-Native (Get-Tool $Config mysqlbinlog) ($options + $file.Name) $archive @{ TZ = 'UTC0' }
         try {
@@ -703,13 +855,16 @@ function Remove-OldBackup {
             Write-BackupLog $Config "Deleted old backup $($backup.Id)"
         }
         $first = ConvertTo-LogNumber $oldest.Manifest.startLog.file
-        $archive = Join-Path $Config.BackupRoot "binlog/$($oldest.Manifest.variables.server_uuid)"
+        $archive = Get-ArchiveFolder $Config $oldest.Manifest
         foreach ($file in Get-ChildItem -LiteralPath $archive -File | Where-Object Name -Match '\.\d{6,}$') {
             $log = ConvertTo-LogNumber $file.Name
             if ($log.Base -eq $first.Base -and $log.Number -lt $first.Number) { Remove-Item -LiteralPath $file.FullName -Force }
         }
-        Get-ChildItem -LiteralPath (Join-Path $Config.BackupRoot 'full') -Directory -Filter '*.partial' |
-            Where-Object { $_.Name -match '^\d{8}T\d{6}Z\.partial$' } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+        # Archives set aside before the oldest kept backup began continue no backup any more.
+        foreach ($folder in Get-ChildItem -LiteralPath (Join-Path $Config.BackupRoot 'binlog') -Directory | Where-Object { $_.Name -match '-reset-(\d{8}T\d{6}Z)$' -and $Matches[1] -le $oldest.Id }) {
+            Remove-Item -LiteralPath $folder.FullName -Recurse -Force
+            Write-BackupLog $Config "Deleted old binary logs $($folder.Name)"
+        }
     } finally { if ($logs) { $logs.Dispose() }; $lock.Dispose() }
 }
 
@@ -726,10 +881,15 @@ function Get-BackupStatus {
         $last = $backups[-1]
         if (-not $last.Verification) { $problems.Add("Backup $($last.Id) has not been verified") }
         elseif (-not $last.Verified) { $problems.Add("Backup $($last.Id) failed: $(@($last.Verification.problems) -join '; ')") }
-        $state = Join-Path $Config.BackupRoot "binlog/$($last.Manifest.variables.server_uuid)/state.json"
+        # A backup that can be used is what counts, so its own logs are checked, for gaps as well.
+        $base = if ($good) { $good } else { $last }
+        $archive = Get-ArchiveFolder $Config $base.Manifest
+        $state = Join-Path $archive 'state.json'
         $reached = if (Test-Path -LiteralPath $state) { (Read-JsonFile $state).copiedThroughUtc } else { $null }
         if (-not $reached) { $problems.Add('No binary logs are archived') }
+        elseif ($archive -like '*-reset-*') { $problems.Add("The source has restarted its binary logs since backup $($base.Id), so later changes cannot be recovered. Take a new full backup now") }
         elseif (($now - (ConvertFrom-UtcText $reached)).TotalMinutes -gt $Config.MaxLogAgeMinutes) { $problems.Add("Binary logs were last copied at $reached") }
+        if ($reached) { try { $null = Get-LogChain $archive $base.Manifest.startLog.file } catch { $problems.Add($_.Exception.Message); $reached = $null } }
     } else { $reached = $null }
     if ((Get-FreeBytes $Config.BackupRoot) -lt $Config.MinFreeGB * 1GB) { $problems.Add("Less than $($Config.MinFreeGB) GB of disk space is free") }
     return [pscustomobject]@{ Healthy = $problems.Count -eq 0; Problems = @($problems); RecoverableToUtc = $reached; Backups = $backups }

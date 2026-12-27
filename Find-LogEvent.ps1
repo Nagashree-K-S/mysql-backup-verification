@@ -18,5 +18,6 @@ $ErrorActionPreference = 'Stop'
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
 Import-Module (Join-Path $PSScriptRoot 'src/BackupTools.psm1') -Force
 $config = Import-BackupConfig $ConfigPath
-$null = Copy-BinaryLog $config
+# If the source is down, the logs copied earlier can still be searched.
+try { $null = Copy-BinaryLog $config } catch { Write-Warning "The newest logs could not be copied, so only the archive is searched. $($_.Exception.Message)" }
 Find-LogEvent $config -Pattern $Pattern -Since $Since -IncludeRows:$IncludeRows
